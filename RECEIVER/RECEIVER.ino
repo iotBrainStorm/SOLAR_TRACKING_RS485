@@ -16,6 +16,7 @@
 #include <Adafruit_AHT10.h>  // For temperature, humidity
 #include <Dusk2Dawn.h>       // For Sunset & Sunrise
 #include <esp_task_wdt.h>    // Hardware watchdog timer
+#include <new>               // Safe non-throwing allocation for /upload JSON body
 
 // -- RS485 Setup
 #define RXD2 16
@@ -166,6 +167,421 @@ bool webServerStarted = false;
 bool nodeRedConnected = false;
 int httpResponseCode = 0;
 
+// -- Node-RED Real-Time Ping State
+volatile bool pendingNodeRedPing = false;
+char nrPingTargetIP[64] = "";
+uint16_t nrPingTargetPort = 1880;
+bool nrPingInProgress = false;
+bool nrPingHasResult = false;
+bool nrPingTcpOk = false;
+bool nrPingHttpOk = false;
+int nrPingHttpCode = 0;
+uint32_t nrPingLatencyMs = 0;
+unsigned long nrLastPushMs = 0;
+uint32_t nrLastPushLatencyMs = 0;
+
+// -- /upload Wireless Flash Uploader (Fixed Auth: esp / 456456, Max 3 Attempts, No Forget)
+bool spiffsMounted = false;
+SemaphoreHandle_t fsMutex = nullptr;
+SemaphoreHandle_t uploadAuthMutex = nullptr;
+
+static constexpr size_t MAX_SMALL_JSON_BYTES = 1024;
+static constexpr uint32_t MIN_FREE_HEAP_FOR_UPLOAD = 16000;
+static constexpr uint8_t UPLOAD_AUTH_MAX_ATTEMPTS = 3;
+static constexpr unsigned long UPLOAD_SESSION_TTL_MS = 900000UL;  // 15 min inactivity timeout
+
+const char *UPLOAD_ADMIN_ID = "esp";
+const char *UPLOAD_ADMIN_PASS = "456456";
+
+uint8_t uploadAuthFailedAttempts = 0;
+bool uploadAuthLocked = false;          // Resets ONLY on fresh hardware restart
+char uploadSessionToken[65] = "";       // 256-bit random hex token (64 chars + NUL)
+IPAddress uploadSessionIp(0, 0, 0, 0);  // Token bound to client IP
+unsigned long uploadSessionLastSeenMs = 0;
+
+struct FsFileUploadSession {
+  bool active = false;
+  AsyncWebServerRequest *owner = nullptr;
+  File file;
+  char path[36] = "";
+  size_t bytesWritten = 0;
+  bool fileOpened = false;
+  bool ok = false;
+  char errorMsg[64] = "";
+};
+FsFileUploadSession fsUploadSession;
+
+struct SmallJsonBody {
+  char data[MAX_SMALL_JSON_BYTES + 1];
+  size_t len = 0;
+  bool overflow = false;
+};
+
+static const char UPLOAD_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Solar Weather Flash Uploader</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#2f81f7;--ok:#3fb950;--warn:#d29922;--err:#f85149}
+  *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  body{margin:0;background:var(--bg);color:var(--tx);padding:20px}
+  .wrap{max-width:720px;margin:0 auto}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:18px;margin-bottom:16px}
+  .hidden{display:none!important}
+  h1{margin:0 0 6px;font-size:20px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .sub{color:var(--mut);font-size:13px;margin:0 0 14px}
+  .field{margin-bottom:12px}
+  .field label{display:block;font-size:12px;color:var(--mut);margin-bottom:5px;font-weight:600}
+  .field input{width:100%;background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px 12px;color:var(--tx);font-size:14px;outline:none}
+  .field input:focus{border-color:var(--acc)}
+  .alert{padding:10px 12px;border-radius:8px;font-size:13px;margin-bottom:12px;border:1px solid var(--bd);background:#0d1117}
+  .alert.err{border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.1);color:#ffa198}
+  .alert.ok{border-color:rgba(63,185,80,.5);background:rgba(63,185,80,.1);color:#7ee787}
+  .alert.warn{border-color:rgba(210,153,34,.5);background:rgba(210,153,34,.1);color:#f2cc60}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:12px}
+  .stat{background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px}
+  .stat b{display:block;font-size:15px;margin-top:2px}
+  .stat span{font-size:11px;color:var(--mut);text-transform:uppercase}
+  .bar{height:8px;background:#21262d;border-radius:99px;overflow:hidden}
+  .bar>div{height:100%;background:var(--acc);width:0%;transition:width .18s}
+  .drop{border:2px dashed var(--bd);border-radius:10px;padding:24px 16px;text-align:center;cursor:pointer;transition:.15s}
+  .drop.over{border-color:var(--acc);background:rgba(47,129,247,.08)}
+  .drop.has-files{border-color:var(--ok);background:rgba(63,185,80,.04);text-align:left;padding:16px}
+  .dz-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap}
+  .dz-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto}
+  .dz-item{display:flex;align-items:center;justify-content:space-between;gap:10px;background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:7px 10px;font-size:13px}
+  .dz-name{font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+  .dz-meta{display:flex;align-items:center;gap:8px;flex-shrink:0}
+  .dz-sz{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--mut)}
+  .dz-rm{background:transparent;border:1px solid rgba(248,81,73,.4);color:var(--err);border-radius:6px;padding:2px 7px;font-size:12px;cursor:pointer}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:center}
+  button,a.btn{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-size:14px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+  button.sec,a.sec{background:#21262d;border:1px solid var(--bd);color:var(--tx)}
+  button.del{background:transparent;border:1px solid rgba(248,81,73,.4);color:var(--err);padding:4px 9px;font-size:12px}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  #log{margin-top:12px;font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:160px;overflow:auto;white-space:pre-wrap;display:none}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--bd)}
+  th{color:var(--mut);font-weight:600;font-size:12px}
+  td.sz{font-family:ui-monospace,Consolas,monospace;color:var(--mut);white-space:nowrap}
+  td.act{text-align:right;white-space:nowrap}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card" id="authCard" style="max-width:440px;margin:32px auto">
+    <h1><span>Protected Flash Uploader</span></h1>
+    <p class="sub">Sign in with Admin credentials. Maximum 3 failed attempts before a fresh hardware restart is required.</p>
+    <div id="authMsg" class="alert hidden"></div>
+    <form id="loginForm" onsubmit="doLogin(event)">
+      <div class="field">
+        <label for="uName">Admin Username</label>
+        <input id="uName" type="text" autocomplete="username" required>
+      </div>
+      <div class="field">
+        <label for="uPass">Password</label>
+        <input id="uPass" type="password" autocomplete="current-password" required>
+      </div>
+      <div class="row">
+        <button id="loginBtn" type="submit">Unlock</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="uploaderApp" class="hidden">
+    <div class="card">
+      <h1>
+        <span>Flash Storage Uploader</span>
+        <span style="display:flex;gap:8px;flex-wrap:wrap">
+          <a class="btn sec" href="/">Open Home</a>
+          <button class="sec" onclick="rebootDevice()">Reboot</button>
+          <button class="del" onclick="doLogout()">Logout</button>
+        </span>
+      </h1>
+      <p class="sub">Drop all <b>.gz</b> / web files from your <code>data/</code> folder here to upload directly into SPIFFS flash.</p>
+      <div class="stats">
+        <div class="stat"><span>Board / FS</span><b id="stBoard">-</b></div>
+        <div class="stat"><span>Storage Used</span><b id="stUsed">-</b></div>
+        <div class="stat"><span>Storage Free</span><b id="stFree">-</b></div>
+        <div class="stat"><span>Free Heap</span><b id="stHeap">-</b></div>
+      </div>
+      <div class="bar"><div id="stBar"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="drop" id="dropZone" onclick="fileInput.click()">
+        <div id="dzEmpty">
+          <div style="font-size:15px;font-weight:600">Drag &amp; drop the files here</div>
+          <div style="font-size:12px;color:var(--mut);margin-top:4px">Supports multiple files (index.html.gz, config.html.gz, dashboard.svg.gz, settings.svg.gz)</div>
+        </div>
+        <div id="dzFilled" class="hidden">
+          <div class="dz-head">
+            <span style="font-size:13px;font-weight:600;color:var(--ok)" id="dzSummary">0 files ready to upload</span>
+            <span style="font-size:12px;color:var(--mut)">Click or drop more files to add</span>
+          </div>
+          <div id="dropFileList" class="dz-list"></div>
+        </div>
+        <input id="fileInput" type="file" multiple style="display:none">
+      </div>
+      <div class="row">
+        <button id="upBtn" onclick="uploadQueued()" disabled>Upload (0)</button>
+        <button id="clrBtn" class="sec" onclick="clearQueue()" disabled>Clear Queue</button>
+        <button class="sec" onclick="loadList()">Refresh List</button>
+        <span id="upStatus" style="font-size:13px;color:var(--mut)"></span>
+      </div>
+      <div class="bar" style="margin-top:10px"><div id="upBar"></div></div>
+      <div id="log"></div>
+    </div>
+
+    <div class="card">
+      <h1 style="font-size:16px;margin-bottom:10px"><span>Files in Flash (<span id="fCount">0</span>)</span></h1>
+      <table>
+        <thead><tr><th>Path</th><th>Size</th><th style="text-align:right">Action</th></tr></thead>
+        <tbody id="fBody"><tr><td colspan="3" style="color:var(--mut)">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<script>
+let authToken = '';
+let queued = [];
+
+const authCard = document.getElementById('authCard');
+const authMsg = document.getElementById('authMsg');
+const loginBtn = document.getElementById('loginBtn');
+const uploaderApp = document.getElementById('uploaderApp');
+
+const dropZone = document.getElementById('dropZone');
+const dzEmpty = document.getElementById('dzEmpty');
+const dzFilled = document.getElementById('dzFilled');
+const dzSummary = document.getElementById('dzSummary');
+const dropFileList = document.getElementById('dropFileList');
+const fileInput = document.getElementById('fileInput');
+const upBtn = document.getElementById('upBtn');
+const clrBtn = document.getElementById('clrBtn');
+const upStatus = document.getElementById('upStatus');
+const upBar = document.getElementById('upBar');
+const logEl = document.getElementById('log');
+
+function escHtml(s){
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtBytes(b){
+  if(b >= 1048576) return (b/1048576).toFixed(2)+' MB';
+  if(b >= 1024) return (b/1024).toFixed(1)+' KB';
+  return b+' B';
+}
+function showAuthAlert(type, msg){
+  authMsg.className = 'alert ' + type;
+  authMsg.textContent = msg;
+  authMsg.classList.remove('hidden');
+}
+function authHeaders(){
+  return authToken ? { 'X-Upload-Token': authToken } : {};
+}
+function lockUiToAuth(msg){
+  authToken = '';
+  uploaderApp.classList.add('hidden');
+  authCard.classList.remove('hidden');
+  if(msg) showAuthAlert('err', msg);
+}
+function addLog(msg){
+  logEl.style.display='block';
+  logEl.textContent += msg + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function renderDropZone(){
+  upBtn.textContent = 'Upload (' + queued.length + ')';
+  upBtn.disabled = queued.length === 0;
+  clrBtn.disabled = queued.length === 0;
+  if(!queued.length){
+    dropZone.classList.remove('has-files');
+    dzEmpty.classList.remove('hidden');
+    dzFilled.classList.add('hidden');
+    dropFileList.innerHTML = '';
+    return;
+  }
+  const totalBytes = queued.reduce((s, f) => s + f.size, 0);
+  dropZone.classList.add('has-files');
+  dzEmpty.classList.add('hidden');
+  dzFilled.classList.remove('hidden');
+  dzSummary.textContent = queued.length + ' file' + (queued.length > 1 ? 's' : '') + ' ready (' + fmtBytes(totalBytes) + ')';
+  dropFileList.innerHTML = queued.map((f, idx) =>
+    '<div class="dz-item" onclick="event.stopPropagation()">' +
+      '<span class="dz-name">' + escHtml(f.name) + '</span>' +
+      '<span class="dz-meta"><span class="dz-sz">' + fmtBytes(f.size) + '</span>' +
+      '<button type="button" class="dz-rm" title="Remove" onclick="removeQueued(' + idx + ',event)">&times;</button></span>' +
+    '</div>'
+  ).join('');
+}
+function addFilesToQueue(fileList){
+  const incoming = Array.from(fileList || []);
+  for(const f of incoming){
+    const existingIdx = queued.findIndex(x => x.name === f.name);
+    if(existingIdx >= 0) queued[existingIdx] = f;
+    else queued.push(f);
+  }
+  fileInput.value = '';
+  renderDropZone();
+}
+function removeQueued(idx, ev){
+  if(ev) ev.stopPropagation();
+  queued.splice(idx, 1);
+  renderDropZone();
+}
+function clearQueue(){
+  queued = [];
+  fileInput.value = '';
+  renderDropZone();
+}
+
+fileInput.addEventListener('change', e => addFilesToQueue(e.target.files));
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('over'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('over'));
+dropZone.addEventListener('drop', e => {
+  e.preventDefault();
+  dropZone.classList.remove('over');
+  addFilesToQueue(e.dataTransfer.files);
+});
+
+async function checkAuthStatus(){
+  try{
+    const r = await fetch('/api/upload-auth/status', { cache:'no-store' });
+    const d = await r.json();
+    if(d.locked){
+      loginBtn.disabled = true;
+      showAuthAlert('err', 'LOCKED: Maximum 3 failed attempts reached. A fresh hardware restart of the ESP32 is required.');
+    } else {
+      loginBtn.disabled = false;
+      if(d.failedAttempts > 0){
+        showAuthAlert('warn', 'Failed attempts: ' + d.failedAttempts + '/3. Remaining: ' + d.remainingAttempts);
+      }
+    }
+  }catch(e){}
+}
+
+async function doLogin(ev){
+  ev.preventDefault();
+  const username = document.getElementById('uName').value.trim();
+  const password = document.getElementById('uPass').value;
+  loginBtn.disabled = true;
+  try{
+    const r = await fetch('/api/upload-auth/login', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ username, password })
+    });
+    const d = await r.json();
+    if(r.ok && d.ok && d.token){
+      authToken = d.token;
+      document.getElementById('uPass').value = '';
+      authMsg.classList.add('hidden');
+      authCard.classList.add('hidden');
+      uploaderApp.classList.remove('hidden');
+      await loadList();
+      return;
+    }
+    if(d.locked){
+      loginBtn.disabled = true;
+      showAuthAlert('err', d.error || 'LOCKED after 3 failed attempts. Fresh hardware restart required.');
+    } else {
+      loginBtn.disabled = false;
+      showAuthAlert('err', (d.error || 'Invalid credentials') + ' (' + d.remainingAttempts + ' attempt(s) left)');
+    }
+  }catch(e){
+    loginBtn.disabled = false;
+    showAuthAlert('err', 'Connection error: ' + e.message);
+  }
+}
+
+async function doLogout(){
+  try{ await fetch('/api/upload-auth/logout', { method:'POST', headers: authHeaders() }); }catch(e){}
+  clearQueue();
+  lockUiToAuth('');
+  showAuthAlert('ok', 'Logged out securely.');
+}
+
+async function uploadQueued(){
+  if(!queued.length || !authToken) return;
+  upBtn.disabled = true;
+  clrBtn.disabled = true;
+  logEl.textContent = '';
+  let okCount = 0;
+  for(let i=0;i<queued.length;i++){
+    const f = queued[i];
+    upStatus.textContent = 'Uploading ' + (i+1) + '/' + queued.length + ': ' + f.name;
+    upBar.style.width = Math.round((i / queued.length) * 100) + '%';
+    const fd = new FormData();
+    fd.append('file', f, f.name);
+    try{
+      const r = await fetch('/api/fs/upload', { method:'POST', headers: authHeaders(), body:fd });
+      if(r.status === 401){ lockUiToAuth('Session expired. Please login again.'); return; }
+      const j = await r.json();
+      if(r.ok && j.ok){
+        okCount++;
+        addLog('[OK] ' + j.path + ' (' + fmtBytes(j.bytes) + ')');
+      } else {
+        addLog('[ERR] ' + f.name + ': ' + (j.error || r.status));
+      }
+    }catch(err){
+      addLog('[ERR] ' + f.name + ': ' + err.message);
+    }
+  }
+  upBar.style.width = '100%';
+  upStatus.textContent = 'Done: ' + okCount + '/' + queued.length + ' uploaded.';
+  clearQueue();
+  await loadList();
+}
+
+async function delFile(path){
+  if(!confirm('Delete ' + path + '?')) return;
+  const r = await fetch('/api/fs/delete?path=' + encodeURIComponent(path), { method:'POST', headers: authHeaders() });
+  if(r.status === 401){ lockUiToAuth('Session expired. Please login again.'); return; }
+  if(r.ok) await loadList();
+}
+
+async function rebootDevice(){
+  if(!confirm('Reboot device now?')) return;
+  const r = await fetch('/api/fs/reboot', { method:'POST', headers: authHeaders() });
+  if(r.status === 401){ lockUiToAuth('Session expired. Please login again.'); return; }
+  upStatus.textContent = 'Rebooting...';
+}
+
+async function loadList(){
+  try{
+    const r = await fetch('/api/fs/list', { cache:'no-store', headers: authHeaders() });
+    if(r.status === 401){ lockUiToAuth('Session expired. Please login again.'); return; }
+    const d = await r.json();
+    document.getElementById('stBoard').textContent = d.board + ' / ' + d.fsType;
+    document.getElementById('stUsed').textContent = fmtBytes(d.usedBytes) + ' / ' + fmtBytes(d.totalBytes);
+    document.getElementById('stFree').textContent = fmtBytes(d.freeBytes);
+    document.getElementById('stHeap').textContent = fmtBytes(d.freeHeap);
+    const pct = d.totalBytes ? Math.min(100, (d.usedBytes / d.totalBytes) * 100) : 0;
+    document.getElementById('stBar').style.width = pct.toFixed(1) + '%';
+    document.getElementById('fCount').textContent = d.files.length;
+    const tb = document.getElementById('fBody');
+    if(!d.files.length){
+      tb.innerHTML = '<tr><td colspan="3" style="color:var(--mut)">No files in flash yet. Upload your data/ files above.</td></tr>';
+      return;
+    }
+    d.files.sort((a,b)=>a.name.localeCompare(b.name));
+    tb.innerHTML = d.files.map(f =>
+      '<tr><td>' + escHtml(f.name) + '</td><td class="sz">' + fmtBytes(f.size) +
+      '</td><td class="act"><button class="del" onclick="delFile(\'' + f.name.replace(/\\/g,'\\\\').replace(/'/g,"\\'") + '\')">Delete</button></td></tr>'
+    ).join('');
+  }catch(e){
+    document.getElementById('fBody').innerHTML = '<tr><td colspan="3" style="color:var(--err)">Failed to read flash list</td></tr>';
+  }
+}
+
+checkAuthStatus();
+</script>
+</body>
+</html>)rawliteral";
+
 // -- Welcome Message
 const char MSG_WELCOME[] PROGMEM = "ESP";
 const char MSG_SUBTITLE[] PROGMEM = "SPV - LOG";
@@ -181,6 +597,7 @@ void sendSettingsToSlave(uint8_t targetDeviceID, uint32_t targetBaudRate);
 void applyMDNS();
 void setReceiveMode();
 void drawCenteredStr(int y, const char *str, const uint8_t *font);
+void executeNodeRedPing();
 
 //////////////////////   SAFE HELPERS   //////////////////////
 
@@ -877,39 +1294,545 @@ void configDateTimeBoot() {
   }
 }
 
+//////////////////////   /upload AUTH & SAFE SPIFFS HELPERS   //////////////////////
+
+String sanitizeUploadPath(String raw) {
+  raw.trim();
+  int slash = raw.lastIndexOf('/');
+  int bslash = raw.lastIndexOf('\\');
+  int cut = (slash > bslash) ? slash : bslash;
+  if (cut >= 0)
+    raw = raw.substring(cut + 1);
+  raw.trim();
+  // SPIFFS max path length on ESP32 is 31 chars including leading '/'
+  if (raw.isEmpty() || raw.indexOf("..") >= 0 || raw.length() > 30)
+    return "";
+  return String("/") + raw;
+}
+
+bool secureEquals(const char *a, const char *b) {
+  if (!a || !b)
+    return false;
+  size_t la = strlen(a);
+  size_t lb = strlen(b);
+  size_t maxLen = (la > lb) ? la : lb;
+  uint8_t diff = (uint8_t)(la ^ lb);
+  for (size_t i = 0; i < maxLen; i++) {
+    uint8_t ca = (i < la) ? (uint8_t)a[i] : 0;
+    uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+bool extractJsonString(const char *json, const char *key, String &out) {
+  if (!json || !key) return false;
+  char pattern[40];
+  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+  const char *p = strstr(json, pattern);
+  if (!p) return false;
+  p += strlen(pattern);
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  if (*p != ':') return false;
+  p++;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  if (*p != '"') return false;
+  p++;
+  out = "";
+  while (*p && *p != '"') {
+    if (*p == '\\' && *(p + 1)) p++;
+    out += *p++;
+  }
+  return (*p == '"');
+}
+
+// Strict fixed credentials check: esp / 456456 (no Forget option)
+bool verifyUploadCredentials(const String &user, const String &pass) {
+  String cleanUser = user;
+  cleanUser.trim();
+  cleanUser.toLowerCase();
+  String cleanPass = pass;
+  cleanPass.trim();
+  if (cleanUser.isEmpty() || cleanPass.isEmpty())
+    return false;
+  return secureEquals(cleanUser.c_str(), UPLOAD_ADMIN_ID) && secureEquals(cleanPass.c_str(), UPLOAD_ADMIN_PASS);
+}
+
+void generateUploadSessionToken(IPAddress clientIp) {
+  uint8_t raw[32];
+  esp_fill_random(raw, sizeof(raw));
+  static const char HEX_CHARS[] = "0123456789abcdef";
+  for (int i = 0; i < 32; i++) {
+    uploadSessionToken[i * 2] = HEX_CHARS[(raw[i] >> 4) & 0x0F];
+    uploadSessionToken[i * 2 + 1] = HEX_CHARS[raw[i] & 0x0F];
+  }
+  uploadSessionToken[64] = '\0';
+  uploadSessionIp = clientIp;
+  uploadSessionLastSeenMs = millis();
+}
+
+void invalidateUploadSession() {
+  memset(uploadSessionToken, 0, sizeof(uploadSessionToken));
+  uploadSessionIp = IPAddress(0, 0, 0, 0);
+  uploadSessionLastSeenMs = 0;
+}
+
+bool isUploadRequestAuthorized(AsyncWebServerRequest *req) {
+  if (!req || !uploadAuthMutex)
+    return false;
+  if (!req->hasHeader("X-Upload-Token"))
+    return false;
+  String hdr = req->getHeader("X-Upload-Token")->value();
+  if (hdr.length() != 64)
+    return false;
+
+  bool ok = false;
+  if (xSemaphoreTake(uploadAuthMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+    if (!uploadAuthLocked && uploadSessionToken[0] != '\0') {
+      bool expired = (millis() - uploadSessionLastSeenMs) > UPLOAD_SESSION_TTL_MS;
+      bool ipMatch = (req->client() && req->client()->remoteIP() == uploadSessionIp);
+      if (!expired && ipMatch && secureEquals(uploadSessionToken, hdr.c_str())) {
+        uploadSessionLastSeenMs = millis();
+        ok = true;
+      } else if (expired) {
+        invalidateUploadSession();
+      }
+    }
+    xSemaphoreGive(uploadAuthMutex);
+  }
+  return ok;
+}
+
+void handleSmallJsonBody(AsyncWebServerRequest *req, uint8_t *data, size_t len,
+                         size_t index, size_t total) {
+  if (index == 0) {
+    SmallJsonBody *buf = new (std::nothrow) SmallJsonBody();
+    req->_tempObject = buf;
+    req->onDisconnect([req]() {
+      if (req->_tempObject) {
+        delete static_cast<SmallJsonBody *>(req->_tempObject);
+        req->_tempObject = nullptr;
+      }
+    });
+    if (buf && total > MAX_SMALL_JSON_BYTES) {
+      buf->overflow = true;
+    }
+  }
+
+  SmallJsonBody *buf = static_cast<SmallJsonBody *>(req->_tempObject);
+  if (!buf || buf->overflow)
+    return;
+
+  if (buf->len + len > MAX_SMALL_JSON_BYTES) {
+    buf->overflow = true;
+    return;
+  }
+
+  memcpy(buf->data + buf->len, data, len);
+  buf->len += len;
+  buf->data[buf->len] = '\0';
+}
+
+void abortFsFileUploadIfOwner(AsyncWebServerRequest *req) {
+  if (!fsMutex)
+    return;
+  if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    if (fsUploadSession.active && fsUploadSession.owner == req) {
+      if (fsUploadSession.file)
+        fsUploadSession.file.close();
+      if (spiffsMounted && fsUploadSession.fileOpened && fsUploadSession.path[0] != '\0' && SPIFFS.exists(fsUploadSession.path)) {
+        SPIFFS.remove(fsUploadSession.path);
+      }
+      fsUploadSession.active = false;
+      fsUploadSession.owner = nullptr;
+      fsUploadSession.fileOpened = false;
+    }
+    xSemaphoreGive(fsMutex);
+  }
+}
+
+void handleFsFileUploadChunk(AsyncWebServerRequest *req, const String &filename,
+                             size_t index, uint8_t *data, size_t len, bool final) {
+  if (!fsMutex)
+    return;
+
+  if (index == 0) {
+    if (!isUploadRequestAuthorized(req))
+      return;
+    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+      return;
+
+    if (fsUploadSession.active) {
+      xSemaphoreGive(fsMutex);
+      return;
+    }
+
+    fsUploadSession.active = true;
+    fsUploadSession.owner = req;
+    fsUploadSession.bytesWritten = 0;
+    fsUploadSession.fileOpened = false;
+    fsUploadSession.ok = false;
+    fsUploadSession.path[0] = '\0';
+    fsUploadSession.errorMsg[0] = '\0';
+
+    req->onDisconnect([req]() {
+      abortFsFileUploadIfOwner(req);
+    });
+
+    String cleanPath = sanitizeUploadPath(filename);
+    if (!spiffsMounted) {
+      strlcpy(fsUploadSession.errorMsg, "SPIFFS not mounted", sizeof(fsUploadSession.errorMsg));
+    } else if (ESP.getFreeHeap() < MIN_FREE_HEAP_FOR_UPLOAD) {
+      strlcpy(fsUploadSession.errorMsg, "Low memory - retry shortly", sizeof(fsUploadSession.errorMsg));
+    } else if (cleanPath.isEmpty()) {
+      strlcpy(fsUploadSession.errorMsg, "Invalid or too-long filename (max 30 chars)", sizeof(fsUploadSession.errorMsg));
+    } else {
+      strlcpy(fsUploadSession.path, cleanPath.c_str(), sizeof(fsUploadSession.path));
+      if (SPIFFS.exists(fsUploadSession.path))
+        SPIFFS.remove(fsUploadSession.path);
+      fsUploadSession.file = SPIFFS.open(fsUploadSession.path, "w");
+      if (!fsUploadSession.file) {
+        strlcpy(fsUploadSession.errorMsg, "Failed to create file in SPIFFS", sizeof(fsUploadSession.errorMsg));
+      } else {
+        fsUploadSession.fileOpened = true;
+        fsUploadSession.ok = true;
+      }
+    }
+    xSemaphoreGive(fsMutex);
+  }
+
+  if (len > 0) {
+    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      if (fsUploadSession.active && fsUploadSession.owner == req && fsUploadSession.ok && fsUploadSession.file) {
+        size_t written = fsUploadSession.file.write(data, len);
+        fsUploadSession.bytesWritten += written;
+        if (written != len) {
+          fsUploadSession.ok = false;
+          strlcpy(fsUploadSession.errorMsg, "Flash write failed (SPIFFS full)", sizeof(fsUploadSession.errorMsg));
+        }
+      }
+      xSemaphoreGive(fsMutex);
+    }
+  }
+
+  if (final) {
+    if (xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      if (fsUploadSession.active && fsUploadSession.owner == req) {
+        if (fsUploadSession.file) {
+          fsUploadSession.file.flush();
+          fsUploadSession.file.close();
+        }
+        if (!fsUploadSession.ok && fsUploadSession.fileOpened && fsUploadSession.path[0] != '\0' && SPIFFS.exists(fsUploadSession.path)) {
+          SPIFFS.remove(fsUploadSession.path);
+        }
+        if (spiffsMounted) {
+          spiffsTotalBytes = SPIFFS.totalBytes();
+          spiffsUsedBytes = SPIFFS.usedBytes();
+        }
+        Serial.printf("[UPLOAD] %s -> %s (%u B)\n",
+                      fsUploadSession.ok ? "OK" : "FAIL",
+                      fsUploadSession.path,
+                      (unsigned)fsUploadSession.bytesWritten);
+      }
+      xSemaphoreGive(fsMutex);
+    }
+  }
+}
+
+void sendWebFile(AsyncWebServerRequest *request, const char *path, const char *contentType) {
+  if (ESP.getFreeHeap() < 12000) {
+    request->send(503, "text/plain", "Low memory");
+    return;
+  }
+
+  String gzPath = String(path) + ".gz";
+  bool noStore = (strcmp(contentType, "text/html") == 0);
+
+  if (spiffsMounted && SPIFFS.exists(gzPath)) {
+    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, gzPath, contentType);
+    response->addHeader("Content-Encoding", "gzip");
+    if (noStore) response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+    return;
+  }
+
+  if (spiffsMounted && SPIFFS.exists(path)) {
+    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, path, contentType);
+    if (noStore) response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+    return;
+  }
+
+  if (strcmp(path, "/index.html") == 0) {
+    Serial.println("[HTTP] /index.html missing -> redirecting to /upload");
+    request->redirect("/upload");
+    return;
+  }
+
+  request->send(404, "text/plain", "File not found (open /upload to add files)");
+}
+
 //////////////////////   SERVER SETUP   //////////////////////
 
 void setupWebServer() {
   if (webServerStarted)
     return;  // Already started — never re-add handlers to avoid memory leaks!
 
-  if (!SPIFFS.exists("/index.html.gz") || !SPIFFS.exists("/config.html.gz") || !SPIFFS.exists("/dashboard.svg.gz") || !SPIFFS.exists("/settings.svg.gz")) {
-    Serial.println("[ERROR] Required .gz files not found in SPIFFS!");
-    return;
-  }
-
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, "/index.html.gz", "text/html");
-    response->addHeader("Content-Encoding", "gzip");
-    request->send(response);
+    sendWebFile(request, "/index.html", "text/html");
   });
-
+  server.on("/index.html", HTTP_GET, [](AsyncWebServerRequest *request) {
+    sendWebFile(request, "/index.html", "text/html");
+  });
   server.on("/config.html", HTTP_GET, [](AsyncWebServerRequest *request) {
-    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, "/config.html.gz", "text/html");
-    response->addHeader("Content-Encoding", "gzip");
-    request->send(response);
+    sendWebFile(request, "/config.html", "text/html");
   });
-
   server.on("/dashboard.svg", HTTP_GET, [](AsyncWebServerRequest *request) {
-    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, "/dashboard.svg.gz", "image/svg+xml");
-    response->addHeader("Content-Encoding", "gzip");
-    request->send(response);
+    sendWebFile(request, "/dashboard.svg", "image/svg+xml");
+  });
+  server.on("/settings.svg", HTTP_GET, [](AsyncWebServerRequest *request) {
+    sendWebFile(request, "/settings.svg", "image/svg+xml");
   });
 
-  server.on("/settings.svg", HTTP_GET, [](AsyncWebServerRequest *request) {
-    AsyncWebServerResponse *response = request->beginResponse(SPIFFS, "/settings.svg.gz", "image/svg+xml");
-    response->addHeader("Content-Encoding", "gzip");
-    request->send(response);
+  // --- Built-in Wireless Flash Uploader (/upload) ---
+  server.on("/upload", HTTP_GET, [](AsyncWebServerRequest *req) {
+    size_t totalLen = sizeof(UPLOAD_HTML) - 1;
+    AsyncWebServerResponse *res = req->beginChunkedResponse(
+      "text/html",
+      [totalLen](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+        if (index >= totalLen) return 0;
+        size_t toCopy = totalLen - index;
+        if (toCopy > maxLen) toCopy = maxLen;
+        memcpy_P(buffer, UPLOAD_HTML + index, toCopy);
+        return toCopy;
+      });
+    res->addHeader("Cache-Control", "no-store");
+    req->send(res);
+  });
+
+  // --- GET /api/upload-auth/status ---
+  server.on("/api/upload-auth/status", HTTP_GET, [](AsyncWebServerRequest *req) {
+    bool locked = false;
+    uint8_t failed = 0;
+    if (uploadAuthMutex && xSemaphoreTake(uploadAuthMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      locked = uploadAuthLocked;
+      failed = uploadAuthFailedAttempts;
+      xSemaphoreGive(uploadAuthMutex);
+    }
+    uint8_t rem = (failed >= UPLOAD_AUTH_MAX_ATTEMPTS) ? 0 : (UPLOAD_AUTH_MAX_ATTEMPTS - failed);
+    char json[128];
+    snprintf(json, sizeof(json),
+             "{\"locked\":%s,\"failedAttempts\":%u,\"remainingAttempts\":%u}",
+             locked ? "true" : "false", failed, rem);
+    AsyncWebServerResponse *res = req->beginResponse(200, "application/json", json);
+    res->addHeader("Cache-Control", "no-store");
+    req->send(res);
+  });
+
+  // --- POST /api/upload-auth/login (esp / 456456, Max 3 failed attempts -> hardware restart required) ---
+  server.on(
+    "/api/upload-auth/login", HTTP_POST,
+    [](AsyncWebServerRequest *req) {
+      SmallJsonBody *buf = static_cast<SmallJsonBody *>(req->_tempObject);
+      String user, pass;
+      if (buf && !buf->overflow && buf->len > 0) {
+        extractJsonString(buf->data, "username", user);
+        extractJsonString(buf->data, "password", pass);
+      }
+      if (buf) {
+        delete buf;
+        req->_tempObject = nullptr;
+      }
+
+      bool alreadyLocked = false;
+      if (uploadAuthMutex && xSemaphoreTake(uploadAuthMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        alreadyLocked = uploadAuthLocked;
+        xSemaphoreGive(uploadAuthMutex);
+      }
+      if (alreadyLocked) {
+        req->send(423, "application/json",
+                  "{\"ok\":false,\"locked\":true,\"remainingAttempts\":0,"
+                  "\"error\":\"Locked after 3 failed attempts. Fresh hardware restart required.\"}");
+        return;
+      }
+
+      bool valid = verifyUploadCredentials(user, pass);
+      int httpCode = 401;
+      char json[220];
+      json[0] = '\0';
+
+      if (uploadAuthMutex && xSemaphoreTake(uploadAuthMutex, pdMS_TO_TICKS(300)) == pdTRUE) {
+        if (valid) {
+          uploadAuthFailedAttempts = 0;
+          IPAddress ip = req->client() ? req->client()->remoteIP() : IPAddress(0, 0, 0, 0);
+          generateUploadSessionToken(ip);
+          snprintf(json, sizeof(json), "{\"ok\":true,\"token\":\"%s\"}", uploadSessionToken);
+          httpCode = 200;
+        } else {
+          if (uploadAuthFailedAttempts < UPLOAD_AUTH_MAX_ATTEMPTS)
+            uploadAuthFailedAttempts++;
+          if (uploadAuthFailedAttempts >= UPLOAD_AUTH_MAX_ATTEMPTS) {
+            uploadAuthLocked = true;
+            invalidateUploadSession();
+          }
+          uint8_t rem = (uploadAuthFailedAttempts >= UPLOAD_AUTH_MAX_ATTEMPTS)
+                          ? 0
+                          : (UPLOAD_AUTH_MAX_ATTEMPTS - uploadAuthFailedAttempts);
+          snprintf(json, sizeof(json),
+                   "{\"ok\":false,\"locked\":%s,\"remainingAttempts\":%u,\"error\":\"%s\"}",
+                   uploadAuthLocked ? "true" : "false", rem,
+                   uploadAuthLocked ? "Maximum attempts reached. Fresh hardware restart required."
+                                    : "Invalid admin username or password");
+          httpCode = uploadAuthLocked ? 423 : 401;
+        }
+        xSemaphoreGive(uploadAuthMutex);
+      }
+
+      AsyncWebServerResponse *res = req->beginResponse(httpCode, "application/json", json);
+      res->addHeader("Cache-Control", "no-store");
+      req->send(res);
+    },
+    nullptr, handleSmallJsonBody);
+
+  // --- POST /api/upload-auth/logout ---
+  server.on("/api/upload-auth/logout", HTTP_POST, [](AsyncWebServerRequest *req) {
+    if (isUploadRequestAuthorized(req) && uploadAuthMutex && xSemaphoreTake(uploadAuthMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      invalidateUploadSession();
+      xSemaphoreGive(uploadAuthMutex);
+    }
+    req->send(200, "application/json", "{\"ok\":true}");
+  });
+
+  // --- POST /api/fs/reboot ---
+  server.on("/api/fs/reboot", HTTP_POST, [](AsyncWebServerRequest *req) {
+    if (!isUploadRequestAuthorized(req)) {
+      req->send(401, "application/json", "{\"ok\":false,\"error\":\"Unauthorized\"}");
+      return;
+    }
+    req->send(200, "application/json", "{\"ok\":true,\"msg\":\"Restarting...\"}");
+    pendingRestart = true;
+  });
+
+  // --- GET /api/fs/list ---
+  server.on("/api/fs/list", HTTP_GET, [](AsyncWebServerRequest *req) {
+    if (!isUploadRequestAuthorized(req)) {
+      req->send(401, "application/json", "{\"ok\":false,\"error\":\"Unauthorized\"}");
+      return;
+    }
+    uint32_t totalB = spiffsMounted ? SPIFFS.totalBytes() : 0;
+    uint32_t usedB = spiffsMounted ? SPIFFS.usedBytes() : 0;
+    uint32_t freeB = (totalB > usedB) ? (totalB - usedB) : 0;
+
+    AsyncResponseStream *res = req->beginResponseStream("application/json");
+    res->addHeader("Cache-Control", "no-store");
+    res->printf("{\"board\":\"ESP32-Dev\",\"fsType\":\"%s\",\"usedBytes\":%lu,\"totalBytes\":%lu,\"freeBytes\":%lu,\"freeHeap\":%lu,\"files\":[",
+                spiffsMounted ? "SPIFFS" : "UNMOUNTED",
+                (unsigned long)usedB, (unsigned long)totalB,
+                (unsigned long)freeB, (unsigned long)ESP.getFreeHeap());
+
+    bool first = true;
+    if (spiffsMounted && fsMutex && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      File root = SPIFFS.open("/");
+      if (root) {
+        for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+          if (f.isDirectory()) continue;
+          String name = String(f.name());
+          if (!name.startsWith("/")) name = String("/") + name;
+          name.replace("\\", "\\\\");
+          name.replace("\"", "\\\"");
+          if (!first) res->print(",");
+          first = false;
+          res->printf("{\"name\":\"%s\",\"size\":%lu}", name.c_str(), (unsigned long)f.size());
+        }
+        root.close();
+      }
+      xSemaphoreGive(fsMutex);
+    }
+    res->print("]}");
+    req->send(res);
+  });
+
+  // --- POST /api/fs/upload ---
+  server.on(
+    "/api/fs/upload", HTTP_POST,
+    [](AsyncWebServerRequest *req) {
+      if (!isUploadRequestAuthorized(req)) {
+        req->send(401, "application/json", "{\"ok\":false,\"error\":\"Unauthorized\"}");
+        return;
+      }
+      bool ok = false;
+      size_t bytes = 0;
+      char path[40] = "";
+      char err[72] = "";
+
+      if (fsMutex && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        if (fsUploadSession.active && fsUploadSession.owner == req) {
+          if (fsUploadSession.file) {
+            fsUploadSession.file.flush();
+            fsUploadSession.file.close();
+          }
+          ok = fsUploadSession.ok;
+          bytes = fsUploadSession.bytesWritten;
+          strlcpy(path, fsUploadSession.path, sizeof(path));
+          strlcpy(err, fsUploadSession.errorMsg, sizeof(err));
+          fsUploadSession.active = false;
+          fsUploadSession.owner = nullptr;
+          fsUploadSession.fileOpened = false;
+        } else {
+          strlcpy(err, "No file received or uploader busy", sizeof(err));
+        }
+        xSemaphoreGive(fsMutex);
+      } else {
+        strlcpy(err, "Storage busy", sizeof(err));
+      }
+
+      char json[192];
+      if (ok) {
+        triggerLED(100);
+        triggerBuzzer(100);
+        snprintf(json, sizeof(json), "{\"ok\":true,\"path\":\"%s\",\"bytes\":%lu}", path, (unsigned long)bytes);
+      } else {
+        snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "Upload failed");
+      }
+      AsyncWebServerResponse *res = req->beginResponse(ok ? 200 : 500, "application/json", json);
+      res->addHeader("Cache-Control", "no-store");
+      req->send(res);
+    },
+    handleFsFileUploadChunk);
+
+  // --- POST /api/fs/delete?path=/filename ---
+  server.on("/api/fs/delete", HTTP_POST, [](AsyncWebServerRequest *req) {
+    if (!isUploadRequestAuthorized(req)) {
+      req->send(401, "application/json", "{\"ok\":false,\"error\":\"Unauthorized\"}");
+      return;
+    }
+    if (!spiffsMounted || !req->hasParam("path")) {
+      req->send(400, "application/json", "{\"ok\":false,\"error\":\"Missing path\"}");
+      return;
+    }
+    String p = sanitizeUploadPath(req->getParam("path")->value());
+    if (p.isEmpty()) {
+      req->send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid path\"}");
+      return;
+    }
+
+    bool removed = false;
+    if (fsMutex && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      if (SPIFFS.exists(p.c_str())) {
+        removed = SPIFFS.remove(p.c_str());
+        spiffsTotalBytes = SPIFFS.totalBytes();
+        spiffsUsedBytes = SPIFFS.usedBytes();
+      }
+      xSemaphoreGive(fsMutex);
+    }
+
+    if (removed) {
+      triggerLED(100);
+      triggerBuzzer(100);
+      req->send(200, "application/json", "{\"ok\":true}");
+    } else {
+      req->send(404, "application/json", "{\"ok\":false,\"error\":\"File not found\"}");
+    }
   });
 
   // Zero-heap stack-allocated JSON response
@@ -1144,10 +2067,90 @@ void setupWebServer() {
     request->send(200, "application/json", json);
   });
 
-  // Safe Device Restart endpoint
+  // Safe Device Restart endpoint (blocked if /upload is locked out so physical restart is enforced)
   server.on("/restart", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (uploadAuthLocked) {
+      request->send(423, "text/plain", "Locked - physical hardware restart required");
+      return;
+    }
     pendingRestart = true;
     request->send(200, "text/plain", "Restarting Device Safely");
+  });
+
+  // Real-Time Node-RED Ping Trigger (tests current form IP/Port without blocking Core 0)
+  server.on("/nodered-ping", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (WiFi.status() != WL_CONNECTED) {
+      request->send(503, "application/json", "{\"ok\":false,\"error\":\"WiFi disconnected\"}");
+      return;
+    }
+    char targetIP[64];
+    uint16_t targetPort = 1880;
+    portENTER_CRITICAL(&settingsMux);
+    strlcpy(targetIP, settings.nodeRedIP, sizeof(targetIP));
+    targetPort = settings.nodeRedPort;
+    portEXIT_CRITICAL(&settingsMux);
+
+    if (request->hasParam("ip", true)) {
+      strlcpy(targetIP, request->getParam("ip", true)->value().c_str(), sizeof(targetIP));
+      sanitizeSafeStr(targetIP, sizeof(targetIP));
+    }
+    if (request->hasParam("port", true)) {
+      int p = request->getParam("port", true)->value().toInt();
+      if (p >= 1 && p <= 65535) targetPort = (uint16_t)p;
+    }
+    if (strlen(targetIP) < 7) {
+      request->send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid IP address\"}");
+      return;
+    }
+
+    portENTER_CRITICAL(&settingsMux);
+    strlcpy(nrPingTargetIP, targetIP, sizeof(nrPingTargetIP));
+    nrPingTargetPort = targetPort;
+    nrPingInProgress = true;
+    pendingNodeRedPing = true;
+    portEXIT_CRITICAL(&settingsMux);
+
+    request->send(200, "application/json", "{\"ok\":true,\"pinging\":true}");
+  });
+
+  // Real-Time Node-RED Status & Ping Telemetry
+  server.on("/nodered-status.json", HTTP_GET, [](AsyncWebServerRequest *request) {
+    bool nrEn, nrConn, pinging, hasRes, tcpOk, httpOk;
+    int lastCode, pingCode;
+    uint32_t pingMs, pushMs;
+    unsigned long lastPushAt;
+
+    portENTER_CRITICAL(&settingsMux);
+    nrEn = (settings.enableNodeRed == 1);
+    nrConn = nodeRedConnected;
+    lastCode = httpResponseCode;
+    pinging = nrPingInProgress;
+    hasRes = nrPingHasResult;
+    tcpOk = nrPingTcpOk;
+    httpOk = nrPingHttpOk;
+    pingCode = nrPingHttpCode;
+    pingMs = nrPingLatencyMs;
+    pushMs = nrLastPushLatencyMs;
+    lastPushAt = nrLastPushMs;
+    portEXIT_CRITICAL(&settingsMux);
+
+    long pushAgoSec = (lastPushAt > 0) ? (long)((millis() - lastPushAt) / 1000UL) : -1;
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
+
+    char json[320];
+    snprintf(json, sizeof(json),
+             "{\"wifiOk\":%s,\"enabled\":%s,\"connected\":%s,\"lastCode\":%d,"
+             "\"lastPushAgo\":%ld,\"lastPushMs\":%lu,\"pinging\":%s,\"hasResult\":%s,"
+             "\"tcpOk\":%s,\"httpOk\":%s,\"pingCode\":%d,\"pingMs\":%lu}",
+             wifiOk ? "true" : "false", nrEn ? "true" : "false", nrConn ? "true" : "false",
+             lastCode, pushAgoSec, (unsigned long)pushMs,
+             pinging ? "true" : "false", hasRes ? "true" : "false",
+             tcpOk ? "true" : "false", httpOk ? "true" : "false",
+             pingCode, (unsigned long)pingMs);
+
+    AsyncWebServerResponse *res = request->beginResponse(200, "application/json", json);
+    res->addHeader("Cache-Control", "no-store");
+    request->send(res);
   });
 
   // Real-Time Wi-Fi Signal % & Status endpoint (matches OLED % formula)
@@ -1228,6 +2231,10 @@ void setupWebServer() {
   });
 
   server.on("/reset", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (uploadAuthLocked) {
+      request->send(423, "text/plain", "Locked - physical hardware restart required");
+      return;
+    }
     pendingFactoryReset = true;
     request->send(200, "text/plain", "Reset to Default Successful");
   });
@@ -1373,6 +2380,11 @@ void processPendingWebActions() {
   if (pendingTimeSync) {
     pendingTimeSync = false;
     syncNTPInBackground();  // Zero blocking, zero OLED interruption
+  }
+
+  if (pendingNodeRedPing) {
+    pendingNodeRedPing = false;
+    executeNodeRedPing();
   }
 
   if (pendingRestart) {
@@ -1676,10 +2688,104 @@ void sendDataToNodeRed() {
            (float)luxValue,
            (float)sunlightPercentage);
 
-  httpResponseCode = http.POST((uint8_t *)jsonPayload, strlen(jsonPayload));
-  nodeRedConnected = (httpResponseCode == 200);
-
+  unsigned long t0 = millis();
+  int code = http.POST((uint8_t *)jsonPayload, strlen(jsonPayload));
+  uint32_t elapsed = millis() - t0;
   http.end();
+
+  portENTER_CRITICAL(&settingsMux);
+  httpResponseCode = code;
+  nodeRedConnected = (code == 200);
+  nrLastPushMs = millis();
+  nrLastPushLatencyMs = elapsed;
+  portEXIT_CRITICAL(&settingsMux);
+}
+
+void executeNodeRedPing() {
+  esp_task_wdt_reset();
+
+  char targetIP[64];
+  uint16_t targetPort = 1880;
+  char savedIP[64];
+  uint16_t savedPort = 1880;
+
+  portENTER_CRITICAL(&settingsMux);
+  strlcpy(targetIP, nrPingTargetIP, sizeof(targetIP));
+  targetPort = nrPingTargetPort;
+  strlcpy(savedIP, settings.nodeRedIP, sizeof(savedIP));
+  savedPort = settings.nodeRedPort;
+  portEXIT_CRITICAL(&settingsMux);
+
+  if (WiFi.status() != WL_CONNECTED || strlen(targetIP) < 7) {
+    portENTER_CRITICAL(&settingsMux);
+    nrPingTcpOk = false;
+    nrPingHttpOk = false;
+    nrPingHttpCode = -2;
+    nrPingLatencyMs = 0;
+    nrPingHasResult = true;
+    nrPingInProgress = false;
+    portEXIT_CRITICAL(&settingsMux);
+    return;
+  }
+
+  // Step 1: Real TCP port reachability test
+  WiFiClient probeClient;
+  unsigned long t0 = millis();
+  bool tcpOk = probeClient.connect(targetIP, targetPort, 1500);
+  uint32_t totalMs = millis() - t0;
+  probeClient.stop();
+  esp_task_wdt_reset();
+
+  int code = -1;
+  bool httpOk = false;
+
+  // Step 2: End-to-end HTTP POST test to /solar-data if TCP port is open
+  if (tcpOk) {
+    char url[112];
+    snprintf(url, sizeof(url), "http://%s:%u/solar-data", targetIP, targetPort);
+
+    WiFiClient httpClient;
+    httpClient.setTimeout(1500);
+    HTTPClient http;
+    http.setConnectTimeout(1500);
+    http.setTimeout(1500);
+    http.setReuse(false);
+
+    if (http.begin(httpClient, url)) {
+      http.addHeader("Content-Type", "application/json");
+      char jsonPayload[200];
+      snprintf(jsonPayload, sizeof(jsonPayload),
+               "{\"ntcTemp\":%.*f,\"ahtTemp\":%.*f,\"humidity\":%.*f,\"lux\":%.1f,\"sunlight\":%.1f}",
+               settings.tempPrecision, safeJsonFloat(ntcTemp),
+               settings.tempPrecision, safeJsonFloat(ahtTemp),
+               settings.humidityPrecision, safeJsonFloat(humidity),
+               (float)luxValue, (float)sunlightPercentage);
+
+      unsigned long tHttp = millis();
+      code = http.POST((uint8_t *)jsonPayload, strlen(jsonPayload));
+      totalMs = millis() - tHttp;
+      httpOk = (code == 200);
+      http.end();
+    }
+  }
+  esp_task_wdt_reset();
+
+  portENTER_CRITICAL(&settingsMux);
+  nrPingTcpOk = tcpOk;
+  nrPingHttpOk = httpOk;
+  nrPingHttpCode = code;
+  nrPingLatencyMs = totalMs;
+  nrPingHasResult = true;
+  nrPingInProgress = false;
+  // Sync live OLED indicator if testing the currently saved Node-RED host
+  if (strcmp(targetIP, savedIP) == 0 && targetPort == savedPort) {
+    httpResponseCode = code;
+    nodeRedConnected = httpOk;
+  }
+  portEXIT_CRITICAL(&settingsMux);
+
+  Serial.printf("[NODE-RED PING] %s:%u -> TCP:%s HTTP:%d (%lu ms)\n",
+                targetIP, targetPort, tcpOk ? "OK" : "FAIL", code, (unsigned long)totalMs);
 }
 
 //////////////////////   SERIAL OUTPUT   //////////////////////
@@ -2163,6 +3269,8 @@ void applyMDNS() {
 
 void setup() {
   Serial.begin(115200);
+  fsMutex = xSemaphoreCreateMutex();
+  uploadAuthMutex = xSemaphoreCreateMutex();
   pinMode(RS485_EN, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUZZER, OUTPUT);
@@ -2192,7 +3300,8 @@ void setup() {
 
   // --- SPIFFS ---
   u8g2.clearBuffer();
-  if (!SPIFFS.begin(true)) {
+  spiffsMounted = SPIFFS.begin(true, "/spiffs", 10);
+  if (!spiffsMounted) {
     u8g2.drawStr(0, 18, "SPIFFS: ERROR");
     Serial.println("[ERROR] SPIFFS Mount Failed!");
   } else {
@@ -2239,6 +3348,7 @@ void setup() {
       u8g2.drawStr(0, 12, "Server Started!");
       u8g2.drawStr(0, 24, "IP Address:");
       u8g2.drawStr(0, 36, WiFi.localIP().toString().c_str());
+      Serial.printf("[UPLOAD] Flash Uploader: http://%s/upload\n", WiFi.localIP().toString().c_str());
     } else {
       u8g2.drawStr(0, 12, "Server Skipped!");
       u8g2.drawStr(0, 24, "Missing .gz files");

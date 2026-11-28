@@ -1489,6 +1489,115 @@
           font-size: 9px;
         }
       }
+
+      /* ====== NODE-RED REAL-TIME PING ====== */
+      .nr-ping-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+
+      .nr-status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 20px;
+        font-size: 12.5px;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        color: rgba(255, 255, 255, 0.7);
+      }
+
+      .nr-status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.35);
+      }
+
+      .nr-status-pill.ok {
+        background: rgba(46, 204, 113, 0.12);
+        border-color: rgba(46, 204, 113, 0.35);
+        color: #2ecc71;
+      }
+      .nr-status-pill.ok .nr-status-dot {
+        background: #2ecc71;
+        box-shadow: 0 0 8px #2ecc71;
+        animation: livePulse 1.8s infinite;
+      }
+
+      .nr-status-pill.warn {
+        background: rgba(255, 159, 67, 0.12);
+        border-color: rgba(255, 159, 67, 0.35);
+        color: #ff9f43;
+      }
+      .nr-status-pill.warn .nr-status-dot {
+        background: #ff9f43;
+        box-shadow: 0 0 8px #ff9f43;
+      }
+
+      .nr-status-pill.err {
+        background: rgba(255, 71, 87, 0.12);
+        border-color: rgba(255, 71, 87, 0.35);
+        color: #ff4757;
+      }
+      .nr-status-pill.err .nr-status-dot {
+        background: #ff4757;
+        box-shadow: 0 0 8px #ff4757;
+      }
+
+      .nr-status-pill.busy {
+        background: rgba(79, 172, 254, 0.12);
+        border-color: rgba(79, 172, 254, 0.35);
+        color: #4facfe;
+      }
+      .nr-status-pill.busy .nr-status-dot {
+        background: #4facfe;
+        box-shadow: 0 0 8px #4facfe;
+        animation: livePulse 0.9s infinite;
+      }
+
+      .nr-ping-controls {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .nr-auto-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12.5px;
+        color: rgba(255, 255, 255, 0.65);
+      }
+
+      .btn-nr-ping {
+        padding: 8px 16px;
+        border-radius: 8px;
+        border: 1px solid rgba(79, 172, 254, 0.45);
+        background: rgba(79, 172, 254, 0.14);
+        color: #4facfe;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: 0.2s;
+      }
+
+      .btn-nr-ping:hover:not(:disabled) {
+        background: linear-gradient(135deg, #4facfe, #00f2fe);
+        color: #0f1923;
+      }
+
+      .btn-nr-ping:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
     </style>
   </head>
 
@@ -1914,6 +2023,64 @@
                 placeholder="10000"
                 required
               />
+            </div>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-section-title">Real-Time Ping</div>
+
+            <div class="nr-ping-header">
+              <div class="nr-status-pill" id="nrStatusPill">
+                <span class="nr-status-dot"></span>
+                <span id="nrStatusText">Idle - Ready to Ping</span>
+              </div>
+
+              <div class="nr-ping-controls">
+                <div class="nr-auto-wrap">
+                  <span>Auto (3s)</span>
+                  <label class="switch">
+                    <input
+                      type="checkbox"
+                      id="nrAutoPingToggle"
+                      onchange="toggleNodeRedAutoPing()"
+                    />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  class="btn-nr-ping"
+                  id="nrPingBtn"
+                  onclick="pingNodeRedNow()"
+                >
+                  Ping Now
+                </button>
+              </div>
+            </div>
+
+            <div class="sun-stats-grid">
+              <div class="sun-stat-box" style="border-left-color: #4facfe">
+                <div class="s-title">Ping Latency</div>
+                <div class="s-val" id="nrLatencyVal" style="color: #4facfe">
+                  -- ms
+                </div>
+              </div>
+              <div class="sun-stat-box" style="border-left-color: #2ecc71">
+                <div class="s-title">TCP Port Status</div>
+                <div class="s-val" id="nrTcpVal" style="color: #2ecc71">--</div>
+              </div>
+              <div class="sun-stat-box" style="border-left-color: #ff9f43">
+                <div class="s-title">HTTP Response</div>
+                <div class="s-val" id="nrHttpVal" style="color: #ff9f43">
+                  --
+                </div>
+              </div>
+              <div class="sun-stat-box" style="border-left-color: #a78bfa">
+                <div class="s-title">Last Push</div>
+                <div class="s-val" id="nrAutoPushVal" style="color: #a78bfa">
+                  --
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -3276,6 +3443,11 @@
         }
         if (name === "time") {
           fetchTimeStatus();
+        }
+        if (name === "nodered") {
+          pollNodeRedStatus();
+        } else {
+          stopNodeRedAutoPing();
         }
 
         if (window.innerWidth <= 768) {
@@ -5514,6 +5686,198 @@
 
         solveStructure("init", true);
       })();
+      // ====== NODE-RED REAL-TIME PING & STATUS ======
+      var isPollingNR = false;
+      var isPingingNR = false;
+      var nrAutoPingTimer = null;
+
+      function setNodeRedPill(cls, text) {
+        var pill = document.getElementById("nrStatusPill");
+        var txt = document.getElementById("nrStatusText");
+        if (!pill || !txt) return;
+        pill.className = "nr-status-pill" + (cls ? " " + cls : "");
+        txt.textContent = text;
+      }
+
+      function renderNodeRedStatus(d) {
+        var latEl = document.getElementById("nrLatencyVal");
+        var tcpEl = document.getElementById("nrTcpVal");
+        var httpEl = document.getElementById("nrHttpVal");
+        var pushEl = document.getElementById("nrAutoPushVal");
+
+        if (!d.enabled) {
+          pushEl.textContent = "Disabled";
+          pushEl.style.color = "rgba(255,255,255,0.45)";
+        } else if (d.lastPushAgo < 0) {
+          pushEl.textContent = "Waiting...";
+          pushEl.style.color = "#a78bfa";
+        } else if (d.connected) {
+          pushEl.textContent =
+            "OK (" + d.lastPushAgo + "s ago • " + d.lastPushMs + " ms)";
+          pushEl.style.color = "#2ecc71";
+        } else {
+          pushEl.textContent =
+            "Failed (" + d.lastCode + " • " + d.lastPushAgo + "s ago)";
+          pushEl.style.color = "#ff4757";
+        }
+
+        if (d.pinging) {
+          setNodeRedPill("busy", "Pinging Node-RED...");
+          return;
+        }
+
+        if (!d.wifiOk) {
+          setNodeRedPill("err", "ESP32 Wi-Fi Disconnected");
+          latEl.textContent = "-- ms";
+          tcpEl.textContent = "Offline";
+          tcpEl.style.color = "#ff4757";
+          httpEl.textContent = "No Wi-Fi";
+          httpEl.style.color = "#ff4757";
+          return;
+        }
+
+        if (!d.hasResult) {
+          if (d.enabled && d.connected) {
+            setNodeRedPill("ok", "Auto-Push Connected (HTTP 200)");
+          } else {
+            setNodeRedPill("", "Idle - Click Ping Now to Test");
+          }
+          return;
+        }
+
+        latEl.textContent = d.pingMs + " ms";
+
+        if (d.tcpOk && d.httpOk) {
+          setNodeRedPill("ok", "Connection OK");
+          tcpEl.textContent = "Reachable";
+          tcpEl.style.color = "#2ecc71";
+          httpEl.textContent = "200 OK";
+          httpEl.style.color = "#2ecc71";
+        } else if (d.tcpOk && !d.httpOk) {
+          setNodeRedPill("warn", "Server Reachable • Endpoint Error");
+          tcpEl.textContent = "Reachable";
+          tcpEl.style.color = "#2ecc71";
+          httpEl.textContent = "HTTP " + d.pingCode;
+          httpEl.style.color = "#ff9f43";
+        } else {
+          setNodeRedPill("err", "Unreachable (Check IP / Port)");
+          tcpEl.textContent = "Refused / Timeout";
+          tcpEl.style.color = "#ff4757";
+          httpEl.textContent = "No Response";
+          httpEl.style.color = "#ff4757";
+        }
+      }
+
+      function pollNodeRedStatus() {
+        if (isPollingNR || isSavingOrResetting) return;
+        var panel = document.getElementById("panel-nodered");
+        if (!panel || !panel.classList.contains("active")) return;
+
+        isPollingNR = true;
+        fetch("/nodered-status.json", { cache: "no-store" })
+          .then(function (r) {
+            if (!r.ok) throw new Error();
+            return r.json();
+          })
+          .then(renderNodeRedStatus)
+          .catch(function () {})
+          .finally(function () {
+            isPollingNR = false;
+          });
+      }
+
+      function pingNodeRedNow() {
+        if (isPingingNR || isSavingOrResetting) return;
+        var ip = document.querySelector("[name=nodeRedIP]").value.trim();
+        var port = document.querySelector("[name=nodeRedPort]").value.trim();
+
+        if (
+          ip.length < 7 ||
+          !port ||
+          Number(port) < 1 ||
+          Number(port) > 65535
+        ) {
+          setNodeRedPill("err", "Enter a valid IP Address and Port first");
+          return;
+        }
+
+        var btn = document.getElementById("nrPingBtn");
+        isPingingNR = true;
+        btn.disabled = true;
+        btn.textContent = "Pinging...";
+        setNodeRedPill("busy", "Pinging " + ip + ":" + port + "...");
+
+        var fd = new FormData();
+        fd.append("ip", ip);
+        fd.append("port", port);
+
+        fetch("/nodered-ping", { method: "POST", body: fd })
+          .then(function (r) {
+            if (!r.ok) throw new Error("Ping rejected");
+            var tries = 0;
+            var waitId = setInterval(function () {
+              tries++;
+              fetch("/nodered-status.json", { cache: "no-store" })
+                .then(function (sr) {
+                  return sr.json();
+                })
+                .then(function (st) {
+                  renderNodeRedStatus(st);
+                  if (!st.pinging || tries >= 12) {
+                    clearInterval(waitId);
+                    isPingingNR = false;
+                    btn.disabled = false;
+                    btn.textContent = "Ping Now";
+                  }
+                })
+                .catch(function () {
+                  if (tries >= 12) {
+                    clearInterval(waitId);
+                    isPingingNR = false;
+                    btn.disabled = false;
+                    btn.textContent = "Ping Now";
+                  }
+                });
+            }, 350);
+          })
+          .catch(function () {
+            setNodeRedPill("err", "Ping request failed");
+            isPingingNR = false;
+            btn.disabled = false;
+            btn.textContent = "Ping Now";
+          });
+      }
+
+      function toggleNodeRedAutoPing() {
+        var chk = document.getElementById("nrAutoPingToggle");
+        if (chk && chk.checked) {
+          pingNodeRedNow();
+          if (nrAutoPingTimer) clearInterval(nrAutoPingTimer);
+          nrAutoPingTimer = setInterval(function () {
+            var panel = document.getElementById("panel-nodered");
+            if (!panel || !panel.classList.contains("active")) {
+              stopNodeRedAutoPing();
+              return;
+            }
+            if (!isPingingNR && !isSavingOrResetting) {
+              pingNodeRedNow();
+            }
+          }, 3000);
+        } else {
+          stopNodeRedAutoPing();
+        }
+      }
+
+      function stopNodeRedAutoPing() {
+        if (nrAutoPingTimer) {
+          clearInterval(nrAutoPingTimer);
+          nrAutoPingTimer = null;
+        }
+        var chk = document.getElementById("nrAutoPingToggle");
+        if (chk) chk.checked = false;
+      }
+
+      setInterval(pollNodeRedStatus, 3000);
     </script>
   </body>
 </html>
