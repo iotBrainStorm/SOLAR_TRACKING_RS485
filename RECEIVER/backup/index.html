@@ -33,7 +33,11 @@
       .header {
         text-align: center;
         margin-bottom: 40px;
-        animation: fadeSlide 1s ease forwards;
+        opacity: 0;
+      }
+
+      body.is-ready .header {
+        animation: fadeSlide 0.8s ease forwards;
       }
 
       .main-title {
@@ -549,10 +553,64 @@
           font-size: 10px;
         }
       }
+
+      /* --- FOUC Proof: hide UI until first sensor.json finishes loading --- */
+      body.is-loading .container,
+      body.is-loading .setup-btn {
+        opacity: 0;
+        visibility: hidden;
+      }
+
+      .container,
+      .setup-btn {
+        transition: opacity 0.25s ease;
+      }
+
+      /* Subtle centered spinner while waiting for first fetch */
+      #pageLoader {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.2s ease;
+        z-index: 2000;
+      }
+
+      body.is-loading #pageLoader {
+        opacity: 1;
+      }
+
+      .loader-ring {
+        width: 34px;
+        height: 34px;
+        border: 3px solid rgba(255, 255, 255, 0.15);
+        border-top-color: #4facfe;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      /* Pre-apply temperature colors so they never flash white */
+      #outsideTemp {
+        color: #ff7859;
+      }
+
+      #solarTemp {
+        color: #cf91ff;
+      }
     </style>
   </head>
 
-  <body>
+  <body class="is-loading">
+    <div id="pageLoader"><div class="loader-ring"></div></div>
     <div class="container">
       <div class="header">
         <h1 class="main-title">SPV MONITORING</h1>
@@ -901,11 +959,11 @@
                   opacity="0.95"
                 />
               </g>
-              <!-- Optimal sunlight zone (exact Bezier match between 45° diagonal axes) -->
+              <!-- Optimal sunlight zone (exact Bezier match between diagonal axes) -->
               <path
                 id="optimalZonePath"
                 d="M 150 140 L 82.5 72.5 Q 150 27.5 217.5 72.5 Z"
-                fill="rgba(255,70,70,0.06)"
+                fill="rgba(255, 110, 90, 0.16)"
               />
               <!-- Horizon line (solid) -->
               <line
@@ -916,49 +974,53 @@
                 stroke="rgba(255,255,255,0.2)"
                 stroke-width="1"
               />
-              <!-- Left 45° diagonal dotted axis (from center to t=0.25 on arc) -->
+              <!-- Left diagonal dotted axis (from center to t=0.25 on arc) -->
               <line
                 id="line45Left"
                 x1="150"
                 y1="140"
                 x2="82.5"
                 y2="72.5"
-                stroke="rgba(255,120,120,0.25)"
+                stroke="rgba(255, 130, 120, 0.45)"
                 stroke-width="1"
                 stroke-dasharray="3,4"
               />
-              <!-- Right 45° diagonal dotted axis (from center to t=0.75 on arc) -->
+              <!-- Right diagonal dotted axis (from center to t=0.75 on arc) -->
               <line
                 id="line45Right"
                 x1="150"
                 y1="140"
                 x2="217.5"
                 y2="72.5"
-                stroke="rgba(255,120,120,0.25)"
+                stroke="rgba(255, 130, 120, 0.45)"
                 stroke-width="1"
                 stroke-dasharray="3,4"
               />
-              <!-- Left 45° time label (rotated along line direction) -->
+              <!-- Left time label (shifted slightly inside the zone with dy="-4") -->
               <text
                 id="time45Left"
                 x="116"
                 y="106"
+                dy="-4"
                 text-anchor="middle"
-                fill="rgba(255,255,255,0.45)"
-                font-size="8"
+                fill="rgba(255, 255, 255, 0.78)"
+                font-size="8.5"
+                font-weight="600"
                 font-family="Segoe UI, sans-serif"
                 transform="rotate(45, 116, 106)"
               >
                 --:--
               </text>
-              <!-- Right 45° time label (rotated along line direction) -->
+              <!-- Right time label (shifted slightly inside the zone with dy="-4") -->
               <text
                 id="time45Right"
                 x="184"
                 y="106"
+                dy="-4"
                 text-anchor="middle"
-                fill="rgba(255,255,255,0.45)"
-                font-size="8"
+                fill="rgba(255, 255, 255, 0.78)"
+                font-size="8.5"
+                font-weight="600"
                 font-family="Segoe UI, sans-serif"
                 transform="rotate(-45, 184, 106)"
               >
@@ -1092,6 +1154,18 @@
       var selectedTZ = 5.5; // default; updated from sensor data
       var prevLux = null; // track previous lux for trend arrow
       var isFetchingSensor = false;
+      var pageRevealed = false;
+
+      function revealPage() {
+        if (pageRevealed) return;
+        pageRevealed = true;
+        updateDateTime();
+        document.body.classList.remove("is-loading");
+        document.body.classList.add("is-ready");
+      }
+
+      // Safety fallback: reveal dashboard even if ESP32 is offline/slow (>2.5s)
+      setTimeout(revealPage, 2500);
 
       function getTimeInTZ(tzOffsetHours) {
         var now = new Date();
@@ -1159,6 +1233,8 @@
               lon,
               tz,
             );
+
+            revealPage();
           })
           .catch(function () {
             // Keep UI stable on transient packet drop
@@ -1245,7 +1321,6 @@
           ")";
       }
 
-      updateDateTime();
       setInterval(updateDateTime, 1000);
 
       function openSetup() {
@@ -1422,9 +1497,18 @@
         document.getElementById("sunsetTime").textContent =
           sunsetStr || "--:--";
 
+        sunriseMin =
+          sunriseMin !== undefined && sunriseMin !== null
+            ? Number(sunriseMin)
+            : -1;
+        sunsetMin =
+          sunsetMin !== undefined && sunsetMin !== null
+            ? Number(sunsetMin)
+            : -1;
+
         var validSunTimes =
-          sunriseMin !== undefined &&
-          sunsetMin !== undefined &&
+          !isNaN(sunriseMin) &&
+          !isNaN(sunsetMin) &&
           sunriseMin >= 0 &&
           sunsetMin > sunriseMin;
 
@@ -1436,6 +1520,8 @@
         var optPath = document.getElementById("optimalZonePath");
         var line45L = document.getElementById("line45Left");
         var line45R = document.getElementById("line45Right");
+        var time45L = document.getElementById("time45Left");
+        var time45R = document.getElementById("time45Right");
 
         if (validSunTimes) {
           noonMin = Math.round((sunriseMin + sunsetMin) / 2);
@@ -1453,13 +1539,23 @@
           );
           var maxElev = calcSunPosition(lat, lon, tz, noonDate).elevation;
 
-          if (maxElev >= 45) {
+          // Use 45° when noon sun reaches >=45°; step down to 30° in winter
+          var zoneAngle =
+            maxElev >= 45
+              ? 45
+              : maxElev >= 30
+                ? 30
+                : maxElev >= 15
+                  ? Math.floor(maxElev * 0.7)
+                  : -1;
+
+          if (zoneAngle > 0) {
             hasOptimalZone = true;
             left45 = findAngleCrossingTime(
               lat,
               lon,
               tz,
-              45,
+              zoneAngle,
               sunriseMin,
               sunsetMin,
               noonMin,
@@ -1469,30 +1565,33 @@
               lat,
               lon,
               tz,
-              45,
+              zoneAngle,
               sunriseMin,
               sunsetMin,
               noonMin,
               "setting",
             );
-            document.getElementById("time45Left").textContent =
-              formatMin(left45);
-            document.getElementById("time45Right").textContent =
-              formatMin(right45);
+            time45L.textContent = formatMin(left45);
+            time45R.textContent = formatMin(right45);
             if (optPath) optPath.style.display = "";
             if (line45L) line45L.style.display = "";
             if (line45R) line45R.style.display = "";
+            if (time45L) time45L.style.display = "";
+            if (time45R) time45R.style.display = "";
           } else {
-            document.getElementById("time45Left").textContent = "--:--";
-            document.getElementById("time45Right").textContent = "--:--";
             if (optPath) optPath.style.display = "none";
             if (line45L) line45L.style.display = "none";
             if (line45R) line45R.style.display = "none";
+            if (time45L) time45L.style.display = "none";
+            if (time45R) time45R.style.display = "none";
           }
         } else {
           document.getElementById("solarNoonTime").textContent = "--:--";
-          document.getElementById("time45Left").textContent = "--:--";
-          document.getElementById("time45Right").textContent = "--:--";
+          if (optPath) optPath.style.display = "none";
+          if (line45L) line45L.style.display = "none";
+          if (line45R) line45R.style.display = "none";
+          if (time45L) time45L.style.display = "none";
+          if (time45R) time45R.style.display = "none";
         }
 
         var svgEl = document.querySelector(".sun-arc-svg");
